@@ -275,13 +275,18 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
 
+    let explicit_state_dir = cli.state_dir.clone();
     let state_dir = cli.state_dir.unwrap_or_else(default_state_dir);
     tokio::fs::create_dir_all(&state_dir)
         .await
         .context("create state_dir")?;
     let device_id = match cli.device_id {
         Some(id) => id,
-        None => get_or_create_device_id(&state_dir).await?,
+        None => {
+            let primary = node::state::device_id_path(explicit_state_dir.as_deref());
+            let legacy = state_dir.join("device_id");
+            node::state::get_or_create_device_id(&primary, Some(&legacy)).await?
+        }
     };
     let device_name = cli.name.unwrap_or_else(default_device_name);
     let ctx = Ctx {
@@ -598,19 +603,6 @@ fn acquire_instance_lock(
     _relay: &str,
 ) -> anyhow::Result<()> {
     Ok(())
-}
-
-async fn get_or_create_device_id(state_dir: &PathBuf) -> anyhow::Result<String> {
-    let p = state_dir.join("device_id");
-    if let Ok(s) = tokio::fs::read_to_string(&p).await {
-        let id = s.trim().to_string();
-        if !id.is_empty() {
-            return Ok(id);
-        }
-    }
-    let id = uuid::Uuid::new_v4().to_string();
-    tokio::fs::write(&p, &id).await.context("write device_id")?;
-    Ok(id)
 }
 
 async fn listen_mode(ctx: &Ctx, room: &str, relay: &str) -> anyhow::Result<()> {

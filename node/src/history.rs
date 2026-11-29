@@ -33,10 +33,14 @@ async fn append_history(event: HistoryEvent) {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
 
-    let line = match serde_json::to_string(&event) {
+    let mut line = match serde_json::to_string(&event) {
         Ok(s) => s,
-        Err(_) => return,
+        Err(e) => {
+            log::warn!("history: serialize event failed: {:#}", e);
+            return;
+        }
     };
+    line.push('\n');
 
     let mut f = match tokio::fs::OpenOptions::new()
         .create(true)
@@ -45,11 +49,16 @@ async fn append_history(event: HistoryEvent) {
         .await
     {
         Ok(v) => v,
-        Err(_) => return,
+        Err(e) => {
+            log::warn!("history: open {} failed: {:#}", p.display(), e);
+            return;
+        }
     };
 
-    let _ = f.write_all(line.as_bytes()).await;
-    let _ = f.write_all(b"\n").await;
+    // Single write_all with trailing newline so concurrent O_APPEND writers don't interleave lines.
+    if let Err(e) = f.write_all(line.as_bytes()).await {
+        log::warn!("history: append {} failed: {:#}", p.display(), e);
+    }
 }
 
 fn kind_to_string(k: &Kind) -> String {

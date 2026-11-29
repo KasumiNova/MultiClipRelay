@@ -41,10 +41,25 @@ fn detect_image_mime(bytes: &[u8], file: &PathBuf) -> anyhow::Result<String> {
 }
 
 pub fn to_png(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    // Fast path: input starts with the 8-byte PNG signature and ends with a complete
+    // 12-byte IEND chunk — pass through without full decode + re-encode.
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    const PNG_IEND: &[u8; 12] = b"\x00\x00\x00\x00IEND\xaeB`\x82";
+    if bytes.len() >= 33 && bytes.starts_with(PNG_SIG) {
+        let tail_start = bytes.len().saturating_sub(64);
+        if bytes[tail_start..].windows(12).any(|w| w == PNG_IEND) {
+            return Ok(bytes.to_vec());
+        }
+    }
+
     let img = image::load_from_memory(bytes).context("decode image")?;
     let mut out = Vec::new();
-    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-        .context("encode png")?;
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut out,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    );
+    img.write_with_encoder(encoder).context("encode png")?;
     Ok(out)
 }
 

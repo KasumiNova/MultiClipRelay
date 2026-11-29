@@ -1,6 +1,8 @@
 use anyhow::Context;
 use tokio::process::Command;
 
+use crate::consts::APPLIED_MARKER_MIME;
+
 pub async fn wl_paste(mime: &str) -> anyhow::Result<Vec<u8>> {
     // wl-paste exits non-zero if the requested type is unavailable.
     let out = Command::new("wl-paste")
@@ -43,9 +45,15 @@ pub async fn wl_copy_multi(items: Vec<(String, Vec<u8>)>) -> anyhow::Result<()> 
         // - Some environments may accidentally interpret PRIMARY text as a "folder name" and
         //   still paste the URI list from the regular clipboard, producing empty weird folders.
         // To reduce these artifacts, only set BOTH for *pure* text copies.
+        let mut has_non_marker = false;
         let only_text = items
             .iter()
-            .all(|(mime, _)| mime.starts_with("text/plain"));
+            .filter(|(mime, _)| mime != APPLIED_MARKER_MIME)
+            .all(|(mime, _)| {
+                has_non_marker = true;
+                mime.starts_with("text/plain")
+            })
+            && has_non_marker;
         let clipboard = if only_text {
             ClipboardType::Both
         } else {

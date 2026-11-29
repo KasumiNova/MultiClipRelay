@@ -1,7 +1,8 @@
 #![cfg(windows)]
 
 use anyhow::Context;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
 
@@ -17,6 +18,8 @@ use node::consts::FILE_SUPPRESS_KEY;
 use crate::win_clipboard;
 use crate::win_image;
 
+const RECENT_APPLIED_TTL: Duration = Duration::from_secs(3);
+
 pub(super) async fn run_win_apply(
     ctx: &super::Ctx,
     room: &str,
@@ -28,8 +31,7 @@ pub(super) async fn run_win_apply(
     let reconnect_backoff = Duration::from_millis(800);
     let heartbeat_interval = Duration::from_secs(20);
 
-    let mut last_applied_sha: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    let mut recent_applied: HashMap<String, (String, Instant)> = HashMap::new();
 
     loop {
         let stream = match connect(relay).await {
@@ -99,10 +101,14 @@ pub(super) async fn run_win_apply(
                 continue;
             }
 
-            // loop prevention: skip if we applied same sha recently
+            // loop prevention: skip duplicate deliveries within RECENT_APPLIED_TTL
             if let Some(sha) = msg.sha256.as_deref() {
                 let key = msg.mime.clone().unwrap_or_else(|| "(no-mime)".to_string());
-                if last_applied_sha.get(&key).map(|s| s.as_str()) == Some(sha) {
+                if recent_applied
+                    .get(&key)
+                    .map(|(s, ts)| s.as_str() == sha && ts.elapsed() < RECENT_APPLIED_TTL)
+                    .unwrap_or(false)
+                {
                     continue;
                 }
             }
@@ -110,18 +116,26 @@ pub(super) async fn run_win_apply(
             match msg.kind {
                 Kind::Text => {
                     let Some(payload) = msg.payload.as_deref() else { continue; };
-                    let text = String::from_utf8_lossy(payload).to_string();
-
                     let mime = "text/plain;charset=utf-8";
                     let sha = msg.sha256.clone().unwrap_or_else(|| sha256_hex(payload));
+                    if recent_applied
+                        .get(mime)
+                        .map(|(s, ts)| s == &sha && ts.elapsed() < RECENT_APPLIED_TTL)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let text = String::from_utf8_lossy(payload).to_string();
 
-                    // Write clipboard with an applied-marker format to prevent feedback loops.
-                    // Marker payload: sha (ascii).
-                    let _ = win_clipboard::set_unicode_text_with_applied_marker(&text, sha.as_bytes());
+                    // Write suppress BEFORE touching the clipboard to prevent feedback races.
+                    set_suppress(&ctx.state_dir, room, mime, &sha, Duration::from_secs(2)).await;
+                    if let Err(e) = win_clipboard::set_unicode_text_with_applied_marker(&text, sha.as_bytes()) {
+                        log::warn!("win-apply: set_unicode_text failed: {:#}", e);
+                        continue;
+                    }
 
                     record_recv(&ctx.device_id, Some(ctx.device_name.clone()), room, relay, &msg).await;
-                    set_suppress(&ctx.state_dir, room, mime, &sha, Duration::from_secs(2)).await;
-                    last_applied_sha.insert(mime.to_string(), sha);
+                    recent_applied.insert(mime.to_string(), (sha, Instant::now()));
 
                     println!("applied text ({} bytes)", payload.len());
                 }
@@ -130,15 +144,24 @@ pub(super) async fn run_win_apply(
 
                     let mime = msg.mime.clone().unwrap_or_else(|| "image/png".to_string());
                     let sha = msg.sha256.clone().unwrap_or_else(|| sha256_hex(payload));
+                    if recent_applied
+                        .get(&mime)
+                        .map(|(s, ts)| s == &sha && ts.elapsed() < RECENT_APPLIED_TTL)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
 
                     // Decode the incoming image and write to Windows clipboard as DIBV5.
                     match win_image::bytes_to_dibv5(payload) {
                         Ok(dibv5) => {
-                            let _ = win_clipboard::set_dibv5_with_applied_marker(&dibv5, sha.as_bytes());
-                            record_recv(&ctx.device_id, Some(ctx.device_name.clone()), room, relay, &msg).await;
-                            // Keep suppress for extra safety (encoding roundtrips can differ).
                             set_suppress(&ctx.state_dir, room, "image/png", &sha, Duration::from_secs(2)).await;
-                            last_applied_sha.insert(mime, sha);
+                            if let Err(e) = win_clipboard::set_dibv5_with_applied_marker(&dibv5, sha.as_bytes()) {
+                                log::warn!("win-apply: set_dibv5 failed: {:#}", e);
+                                continue;
+                            }
+                            record_recv(&ctx.device_id, Some(ctx.device_name.clone()), room, relay, &msg).await;
+                            recent_applied.insert(mime, (sha, Instant::now()));
                             println!("applied image ({} bytes)", payload.len());
                         }
                         Err(e) => {
@@ -150,6 +173,13 @@ pub(super) async fn run_win_apply(
                     let Some(payload) = msg.payload.as_deref() else { continue; };
 
                     let sha = msg.sha256.clone().unwrap_or_else(|| sha256_hex(payload));
+                    if recent_applied
+                        .get(FILE_SUPPRESS_KEY)
+                        .map(|(s, ts)| s == &sha && ts.elapsed() < RECENT_APPLIED_TTL)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
                     let sha8 = first_8(&sha).to_string();
                     let out_dir = received_dir().join(&sha8);
                     tokio::fs::create_dir_all(&out_dir).await.ok();
@@ -176,11 +206,14 @@ pub(super) async fn run_win_apply(
                         items.push(out_dir.clone());
                     }
 
-                    let _ = win_clipboard::set_hdrop_paths_with_applied_marker(&items, sha.as_bytes());
+                    if let Err(e) = win_clipboard::set_hdrop_paths_with_applied_marker(&items, sha.as_bytes()) {
+                        log::warn!("win-apply: set_hdrop_paths failed: {:#}", e);
+                        continue;
+                    }
 
                     record_recv(&ctx.device_id, Some(ctx.device_name.clone()), room, relay, &msg).await;
                     set_file_suppress(&ctx.state_dir, room, &sha, Duration::from_secs(2)).await;
-                    last_applied_sha.insert(FILE_SUPPRESS_KEY.to_string(), sha);
+                    recent_applied.insert(FILE_SUPPRESS_KEY.to_string(), (sha, Instant::now()));
 
                     println!("applied file bundle -> {} item(s) ({} bytes)", items.len(), payload.len());
                 }

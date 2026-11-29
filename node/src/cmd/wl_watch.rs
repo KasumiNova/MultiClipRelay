@@ -1,4 +1,5 @@
 use anyhow::Context;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -11,13 +12,14 @@ use node::clipboard::wl_paste;
 use node::consts::{
     APPLIED_MARKER_MIME, GNOME_COPIED_FILES_MIME, KDE_URI_LIST_MIME, URI_LIST_MIME,
 };
-use node::dedup::{last_sent_get, last_sent_set};
+use node::dedup::{last_sent_get_sync, last_sent_set, last_sent_set_sync};
 use node::hash::sha256_hex;
 use node::history::record_send;
 use node::image_mode::{parse_image_mode, ImageMode};
 use node::net::{connect, send_frame, send_join};
 use node::paths::{first_8, received_dir};
-use node::suppress::{is_file_suppressed, is_suppressed, set_suppress};
+use node::state::{device_id_path, get_or_create_device_id};
+use node::suppress::{is_file_suppressed, is_suppressed, is_suppressed_sync, set_suppress};
 use node::transfer_file::{collect_clipboard_paths, send_paths_as_file};
 use node::transfer_image::{image_mimes, to_png};
 
@@ -32,13 +34,160 @@ fn image_ext_from_mime(mime: &str) -> Option<&'static str> {
     }
 }
 
+fn is_file_mime(mime: &str) -> bool {
+    mime == URI_LIST_MIME || mime == KDE_URI_LIST_MIME || mime == GNOME_COPIED_FILES_MIME
+}
+
+fn has_mime(types: &str, target: &str) -> bool {
+    types.lines().any(|l| l.trim() == target)
+}
+
+/// Picks the single highest-priority MIME type from `wl-paste --list-types` output.
+/// Priority: file URI lists > images (mode-dependent order) > UTF-8 text > plain text.
+fn choose_best_mime(types: &str, image_mode: ImageMode) -> Option<&'static str> {
+    if has_mime(types, URI_LIST_MIME) {
+        return Some(URI_LIST_MIME);
+    }
+    if has_mime(types, KDE_URI_LIST_MIME) {
+        return Some(KDE_URI_LIST_MIME);
+    }
+    if has_mime(types, GNOME_COPIED_FILES_MIME) {
+        return Some(GNOME_COPIED_FILES_MIME);
+    }
+
+    let image_order: [&'static str; 4] = if image_mode == ImageMode::MultiMime {
+        ["image/jpeg", "image/webp", "image/gif", "image/png"]
+    } else {
+        ["image/png", "image/jpeg", "image/webp", "image/gif"]
+    };
+    for m in image_order {
+        if has_mime(types, m) {
+            return Some(m);
+        }
+    }
+
+    if has_mime(types, "text/plain;charset=utf-8") {
+        return Some("text/plain;charset=utf-8");
+    }
+    if has_mime(types, "text/plain") {
+        return Some("text/plain");
+    }
+    None
+}
+
+async fn suppress_text_after_file(state_dir: &PathBuf, room: &str) {
+    // File clipboards may also expose a text/plain `file:///...` representation.
+    // Suppress text sends briefly to avoid overriding receiver clipboard with host paths.
+    let ttl = Duration::from_millis(1500);
+    set_suppress(state_dir, room, "text/plain;charset=utf-8", "*", ttl).await;
+    set_suppress(state_dir, room, "text/plain", "*", ttl).await;
+}
+
+async fn collect_existing_paths(bytes: &[u8]) -> Vec<PathBuf> {
+    let mut uniq = BTreeSet::new();
+    for p in collect_clipboard_paths(bytes) {
+        if tokio::fs::metadata(&p).await.is_ok() {
+            uniq.insert(p);
+        }
+    }
+    uniq.into_iter().collect()
+}
+
+fn dedup_paths(bytes: &[u8]) -> Vec<PathBuf> {
+    collect_clipboard_paths(bytes)
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 async fn persist_image_best_effort(sha: &str, mime: &str, bytes: &[u8]) {
     let sha8 = first_8(sha).to_string();
     let dir = received_dir().join(&sha8);
     tokio::fs::create_dir_all(&dir).await.ok();
     let ext = image_ext_from_mime(mime).unwrap_or("bin");
     let p = dir.join(format!("image.{ext}"));
-    let _ = tokio::fs::write(&p, bytes).await;
+    if let Err(e) = tokio::fs::write(&p, bytes).await {
+        log::debug!("wl-watch: failed to cache image preview {}: {:#}", p.display(), e);
+    }
+}
+
+/// Atomically checks suppress + last_sent and claims `sha` under a blocking file lock
+/// offloaded to `spawn_blocking` so Tokio worker threads are never blocked by `flock`.
+async fn claim_send_slot(
+    state_dir: &PathBuf,
+    room: &str,
+    send_mime: &str,
+    sha: &str,
+) -> bool {
+    let state_dir = state_dir.clone();
+    let room = room.to_string();
+    let send_mime = send_mime.to_string();
+    let sha = sha.to_string();
+    match tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        let _guard = {
+            let lock_path = state_dir.join(format!(
+                "wl-watch-dedup_{}_{}.lock",
+                node::paths::safe_for_filename(&room),
+                node::paths::safe_for_filename(&send_mime)
+            ));
+            match node::state::acquire_blocking_flock(&lock_path) {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    log::warn!("wl-watch-hook: dedup lock failed: {:#}", e);
+                    None
+                }
+            }
+        };
+        if is_suppressed_sync(&state_dir, &room, &send_mime, &sha) {
+            return false;
+        }
+        if last_sent_get_sync(&state_dir, &room, &send_mime).as_deref() == Some(sha.as_str()) {
+            return false;
+        }
+        last_sent_set_sync(&state_dir, &room, &send_mime, &sha);
+        true
+    })
+    .await
+    {
+        Ok(allowed) => allowed,
+        Err(e) => {
+            log::warn!("wl-watch-hook: claim_send_slot join error: {:#}", e);
+            false
+        }
+    }
+}
+
+/// Clears `last_sent` on send failure ONLY if it still matches `expected_sha`,
+/// preventing a timed-out send from wiping a newer clipboard entry's dedup state.
+async fn release_send_slot_if_matches(
+    state_dir: &PathBuf,
+    room: &str,
+    send_mime: &str,
+    expected_sha: &str,
+) {
+    let state_dir = state_dir.clone();
+    let room = room.to_string();
+    let send_mime = send_mime.to_string();
+    let expected_sha = expected_sha.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        let _guard = {
+            let lock_path = state_dir.join(format!(
+                "wl-watch-dedup_{}_{}.lock",
+                node::paths::safe_for_filename(&room),
+                node::paths::safe_for_filename(&send_mime)
+            ));
+            node::state::acquire_blocking_flock(&lock_path).ok()
+        };
+        if last_sent_get_sync(&state_dir, &room, &send_mime).as_deref()
+            == Some(expected_sha.as_str())
+        {
+            last_sent_set_sync(&state_dir, &room, &send_mime, "");
+        }
+    })
+    .await;
 }
 
 pub(super) async fn wl_watch_hook() -> anyhow::Result<()> {
@@ -56,12 +205,24 @@ pub(super) async fn wl_watch_hook() -> anyhow::Result<()> {
         }
     };
 
-    let state_dir = std::env::var_os("MCR_STATE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(super::default_state_dir);
+    let env_state_dir = std::env::var_os("MCR_STATE_DIR").map(PathBuf::from);
+    let default_sd = super::default_state_dir();
+    let explicit_state_dir = env_state_dir
+        .as_deref()
+        .filter(|p| *p != default_sd.as_path());
+    let state_dir = env_state_dir.clone().unwrap_or(default_sd);
     tokio::fs::create_dir_all(&state_dir).await.ok();
 
-    let device_id = std::env::var("MCR_DEVICE_ID").unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
+    // Prefer MCR_DEVICE_ID injected by parent `wl-watch`; if absent, resolve the same
+    // persistent device_id on disk rather than minting an unrelated random UUID.
+    let device_id = match std::env::var("MCR_DEVICE_ID") {
+        Ok(id) if !id.trim().is_empty() => id.trim().to_string(),
+        _ => {
+            let primary = device_id_path(explicit_state_dir);
+            let legacy = state_dir.join("device_id");
+            get_or_create_device_id(&primary, Some(&legacy)).await?
+        }
+    };
     let room = std::env::var("MCR_ROOM").unwrap_or_else(|_| "default".to_string());
     let relay = std::env::var("MCR_RELAY").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
 
@@ -88,95 +249,30 @@ pub(super) async fn wl_watch_hook() -> anyhow::Result<()> {
         device_name,
     };
 
-    // If we were triggered by a specific watcher, wl-paste pipes that type to stdin.
-    // Prefer using stdin bytes directly (avoids nested wl-paste calls which can be flaky).
+    // If triggered by a MIME-specific watcher, check offered types FIRST before reading stdin.
+    // This short-circuits immediately (0 payload bytes read) when:
+    //   1) the selection carries APPLIED_MARKER_MIME (written by local wl-apply), or
+    //   2) another watcher owns the highest-priority MIME for this selection.
     let candidate = std::env::var("MCR_WATCH_CANDIDATE_MIME").ok();
     if let Some(candidate) = candidate {
         debug(&format!("hook: candidate={}", candidate));
-        let cap = if candidate.starts_with("image/") {
-            max_image_bytes
-        } else {
-            // text + uri-list/gnome are tiny in practice, but keep a generous cap.
-            std::cmp::max(max_text_bytes, max_file_bytes)
-        };
 
-        let mut stdin = tokio::io::stdin();
-        let mut stored: Vec<u8> = Vec::new();
-        let mut buf = [0u8; 8192];
-        let mut too_big = false;
-        loop {
-            let n = match stdin.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(_) => break,
-            };
-            if !too_big {
-                if stored.len() + n > cap {
-                    too_big = true;
-                } else {
-                    stored.extend_from_slice(&buf[..n]);
-                }
-            }
-            // If too_big, continue draining without storing to avoid blocking wl-paste.
-        }
-        if too_big {
-            debug(&format!("hook: stdin too big (cap={})", cap));
-            return Ok(());
-        }
-
-        debug(&format!("hook: stdin_bytes={}", stored.len()));
-
-        // Determine best MIME for this selection.
         let out = match Command::new("wl-paste").arg("--list-types").output().await {
             Ok(o) => o,
-            Err(_) => return Ok(()),
+            Err(e) => {
+                log::warn!("wl-watch-hook: wl-paste --list-types failed: {:#}", e);
+                return Ok(());
+            }
         };
         let types = String::from_utf8_lossy(&out.stdout);
-        let has = |m: &str| types.lines().any(|l| l.trim() == m);
 
-        // If the clipboard contains our "applied" marker, it was written by wl-apply.
-        // Ignore to prevent feedback loops (apply -> watch -> re-send).
-        if has(APPLIED_MARKER_MIME) {
+        if has_mime(&types, APPLIED_MARKER_MIME) {
             debug("hook: applied marker present; ignore");
             return Ok(());
         }
 
-        let chosen = if has(URI_LIST_MIME) {
-            URI_LIST_MIME
-        } else if has(KDE_URI_LIST_MIME) {
-            KDE_URI_LIST_MIME
-        } else if has(GNOME_COPIED_FILES_MIME) {
-            GNOME_COPIED_FILES_MIME
-        } else {
-            let choose_image = || {
-                if im == ImageMode::MultiMime {
-                    for m in ["image/jpeg", "image/webp", "image/gif", "image/png"] {
-                        if has(m) {
-                            return Some(m);
-                        }
-                    }
-                } else {
-                    if has("image/png") {
-                        return Some("image/png");
-                    }
-                    for m in ["image/jpeg", "image/webp", "image/gif"] {
-                        if has(m) {
-                            return Some(m);
-                        }
-                    }
-                }
-                None
-            };
-
-            if let Some(m) = choose_image() {
-                m
-            } else if has("text/plain;charset=utf-8") {
-                "text/plain;charset=utf-8"
-            } else if has("text/plain") {
-                "text/plain"
-            } else {
-                return Ok(());
-            }
+        let Some(chosen) = choose_best_mime(&types, im) else {
+            return Ok(());
         };
 
         if candidate != chosen {
@@ -186,13 +282,45 @@ pub(super) async fn wl_watch_hook() -> anyhow::Result<()> {
 
         debug(&format!("hook: chosen={}", chosen));
 
-        // Publish using the stdin bytes for the chosen type.
-        if chosen == URI_LIST_MIME || chosen == KDE_URI_LIST_MIME || chosen == GNOME_COPIED_FILES_MIME {
-            // Multiple supervised wl-paste watchers can trigger nearly at the same time.
-            // Use a short-lived non-blocking lock to ensure we only process one file event
-            // per clipboard change, preventing duplicate sends and feedback-loop amplification.
+        let cap = if candidate.starts_with("image/") {
+            max_image_bytes
+        } else {
+            std::cmp::max(max_text_bytes, max_file_bytes)
+        };
+
+        let mut stdin = tokio::io::stdin();
+        let mut stored: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 16384];
+        loop {
+            let n = match stdin.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    log::warn!("wl-watch-hook: stdin read error for {}: {:#}", chosen, e);
+                    return Ok(());
+                }
+            };
+            if stored.len() + n > cap {
+                debug(&format!("hook: stdin too big (cap={})", cap));
+                return Ok(());
+            }
+            stored.extend_from_slice(&buf[..n]);
+        }
+
+        debug(&format!("hook: stdin_bytes={}", stored.len()));
+        if stored.is_empty() {
+            return Ok(());
+        }
+
+        // Publish file URIs when a file-list MIME was chosen.
+        if is_file_mime(chosen) {
             #[cfg(unix)]
-            let _hook_lock = match super::acquire_instance_lock(&ctx.state_dir, "wl-watch-hook-file", &room, &relay) {
+            let _hook_lock = match super::acquire_instance_lock(
+                &ctx.state_dir,
+                "wl-watch-hook-file",
+                &room,
+                &relay,
+            ) {
                 Ok(f) => Some(f),
                 Err(e) => {
                     debug(&format!("hook: file lock busy or error: {:#}", e));
@@ -200,12 +328,7 @@ pub(super) async fn wl_watch_hook() -> anyhow::Result<()> {
                 }
             };
 
-            let paths = collect_clipboard_paths(&stored);
-            let mut uniq: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
-            for p in paths {
-                uniq.insert(p);
-            }
-            let paths: Vec<PathBuf> = uniq.into_iter().collect();
+            let paths = dedup_paths(&stored);
             if paths.is_empty() {
                 debug("hook: no paths in uri-list");
                 return Ok(());
@@ -221,86 +344,58 @@ pub(super) async fn wl_watch_hook() -> anyhow::Result<()> {
             )
             .await?;
 
-            // File clipboards may also provide a text/plain `file:///...` representation.
-            // Suppress text sends briefly to avoid overriding receiver clipboard with host paths.
-            set_suppress(
-                &ctx.state_dir,
-                &room,
-                "text/plain;charset=utf-8",
-                "*",
-                Duration::from_millis(1500),
-            )
-            .await;
-            set_suppress(
-                &ctx.state_dir,
-                &room,
-                "text/plain",
-                "*",
-                Duration::from_millis(1500),
-            )
-            .await;
+            suppress_text_after_file(&ctx.state_dir, &room).await;
             debug("hook: sent file bundle");
             return Ok(());
         }
 
-        // Some clipboard producers may expose file copies as plain text containing `file:///...`
-        // without offering `text/uri-list` consistently. Treat such payloads as file clipboard.
+        // Some clipboard producers expose file copies as plain text containing `file:///...`.
         if chosen.starts_with("text/plain") {
-            let mut paths = collect_clipboard_paths(&stored);
-            if !paths.is_empty() {
-                let mut existing: Vec<PathBuf> = Vec::new();
-                for p in paths.drain(..) {
-                    if tokio::fs::metadata(&p).await.is_ok() {
-                        existing.push(p);
-                    }
-                }
-
-                let mut uniq: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
-                for p in existing {
-                    uniq.insert(p);
-                }
-                let existing: Vec<PathBuf> = uniq.into_iter().collect();
-
-                if !existing.is_empty() {
-                    let _ = send_paths_as_file(
-                        &ctx.state_dir,
-                        &ctx.device_id,
-                        &ctx.device_name,
-                        &room,
-                        &relay,
-                        existing,
-                        max_file_bytes,
-                    )
-                    .await?;
-
-                    // Suppress follow-up text/plain `file:///...` updates.
-                    set_suppress(
-                        &ctx.state_dir,
-                        &room,
-                        "text/plain;charset=utf-8",
-                        "*",
-                        Duration::from_millis(1500),
-                    )
-                    .await;
-                    set_suppress(
-                        &ctx.state_dir,
-                        &room,
-                        "text/plain",
-                        "*",
-                        Duration::from_millis(1500),
-                    )
-                    .await;
-                    debug("hook: text looked like file URIs; sent as file bundle");
-                    return Ok(());
-                }
+            let existing = collect_existing_paths(&stored).await;
+            if !existing.is_empty() {
+                let _ = send_paths_as_file(
+                    &ctx.state_dir,
+                    &ctx.device_id,
+                    &ctx.device_name,
+                    &room,
+                    &relay,
+                    existing,
+                    max_file_bytes,
+                )
+                .await?;
+                suppress_text_after_file(&ctx.state_dir, &room).await;
+                debug("hook: text looked like file URIs; sent as file bundle");
+                return Ok(());
             }
+        }
+
+        // Enforce max_text_bytes for plain text after ruling out file-URI lists
+        // (stdin read cap was max(max_text_bytes, max_file_bytes) to allow URI lists).
+        if chosen.starts_with("text/") && stored.len() > max_text_bytes {
+            debug(&format!(
+                "hook: text too big ({} > {})",
+                stored.len(),
+                max_text_bytes
+            ));
+            return Ok(());
         }
 
         let (send_mime, send_bytes) = if chosen.starts_with("image/") {
             match im {
                 ImageMode::ForcePng => match to_png(&stored) {
-                    Ok(png) => ("image/png", png),
+                    Ok(png) => {
+                        if png.len() > max_image_bytes {
+                            log::warn!(
+                                "wl-watch-hook: transcoded png exceeds max_image_bytes ({} > {})",
+                                png.len(),
+                                max_image_bytes
+                            );
+                            return Ok(());
+                        }
+                        ("image/png", png)
+                    }
                     Err(e) => {
+                        log::warn!("wl-watch-hook: to_png failed: {:#}", e);
                         debug(&format!("hook: to_png failed: {:#}", e));
                         return Ok(());
                     }
@@ -313,17 +408,8 @@ pub(super) async fn wl_watch_hook() -> anyhow::Result<()> {
 
         let sha = sha256_hex(&send_bytes);
 
-        // Cross-process dedup: `wl-paste --watch` can fire multiple times for the same
-        // selection change (esp. multi-mime producers). Keep a small persistent
-        // "last sent sha" per room + mime to avoid re-sending identical payloads.
-        if let Some(last) = last_sent_get(&ctx.state_dir, &room, send_mime).await {
-            if last == sha {
-                debug(&format!("hook: lastsent hit mime={} sha={}", send_mime, sha));
-                return Ok(());
-            }
-        }
-        if is_suppressed(&ctx.state_dir, &room, send_mime, &sha).await {
-            debug(&format!("hook: suppressed mime={} sha={}", send_mime, sha));
+        if !claim_send_slot(&ctx.state_dir, &room, send_mime, &sha).await {
+            debug(&format!("hook: suppressed or deduped mime={} sha={}", send_mime, sha));
             return Ok(());
         }
 
@@ -336,6 +422,8 @@ pub(super) async fn wl_watch_hook() -> anyhow::Result<()> {
         let stream = match connect(&relay).await {
             Ok(s) => s,
             Err(e) => {
+                release_send_slot_if_matches(&ctx.state_dir, &room, send_mime, &sha).await;
+                log::warn!("wl-watch-hook: connect to {} failed: {:#}", relay, e);
                 debug(&format!("hook: connect failed: {:#}", e));
                 return Ok(());
             }
@@ -353,11 +441,12 @@ pub(super) async fn wl_watch_hook() -> anyhow::Result<()> {
         }
         msg.sha256 = Some(sha.clone());
         if let Err(e) = send_frame(stream, msg.to_bytes()).await {
+            release_send_slot_if_matches(&ctx.state_dir, &room, send_mime, &sha).await;
+            log::warn!("wl-watch-hook: send_frame failed: {:#}", e);
             debug(&format!("hook: send_frame failed: {:#}", e));
             return Ok(());
         }
 
-        last_sent_set(&ctx.state_dir, &room, send_mime, &sha).await;
         log::debug!(
             "wl-watch: sent kind={:?} mime={} bytes={} sha={:?}",
             msg.kind,
@@ -961,72 +1050,33 @@ pub(super) async fn wl_publish_current(
     image_mode: ImageMode,
 ) -> anyhow::Result<()> {
     // Auto mode: determine the best MIME to publish based on current offers.
-    // This is used by wl-watch(watch) to stay robust even when the clipboard
-    // does not currently offer a particular MIME type at startup.
     let mime = if mime == "auto" {
         let out = match Command::new("wl-paste").arg("--list-types").output().await {
             Ok(o) => o,
-            Err(_) => return Ok(()),
-        };
-        let types = String::from_utf8_lossy(&out.stdout);
-        let has = |m: &str| types.lines().any(|l| l.trim() == m);
-
-        let chosen = if has(URI_LIST_MIME) {
-            URI_LIST_MIME
-        } else if has(KDE_URI_LIST_MIME) {
-            KDE_URI_LIST_MIME
-        } else if has(GNOME_COPIED_FILES_MIME) {
-            GNOME_COPIED_FILES_MIME
-        } else {
-            // Prefer images when available.
-            let choose_image = || {
-                if image_mode == ImageMode::MultiMime {
-                    // Prefer original formats over PNG when we can offer a PNG fallback.
-                    for m in ["image/jpeg", "image/webp", "image/gif", "image/png"] {
-                        if has(m) {
-                            return Some(m);
-                        }
-                    }
-                } else {
-                    // Prefer PNG if present.
-                    if has("image/png") {
-                        return Some("image/png");
-                    }
-                    for m in ["image/jpeg", "image/webp", "image/gif"] {
-                        if has(m) {
-                            return Some(m);
-                        }
-                    }
-                }
-                None
-            };
-
-            if let Some(m) = choose_image() {
-                m
-            } else if has("text/plain;charset=utf-8") {
-                "text/plain;charset=utf-8"
-            } else if has("text/plain") {
-                "text/plain"
-            } else {
+            Err(e) => {
+                log::warn!("wl-publish-current: wl-paste --list-types failed: {:#}", e);
                 return Ok(());
             }
         };
-
-        // When invoked by wl-watch(watch), multiple MIME-specific watchers may fire.
-        // Only allow the watcher whose candidate MIME matches our chosen best MIME.
+        let types = String::from_utf8_lossy(&out.stdout);
+        if has_mime(&types, APPLIED_MARKER_MIME) {
+            return Ok(());
+        }
+        let Some(chosen) = choose_best_mime(&types, image_mode) else {
+            return Ok(());
+        };
         if let Ok(candidate) = std::env::var("MCR_WATCH_CANDIDATE_MIME") {
             if candidate != chosen {
                 return Ok(());
             }
         }
-
         chosen
     } else {
         mime
     };
 
     // File selection: read uri-list and send file bytes.
-    if mime == URI_LIST_MIME || mime == KDE_URI_LIST_MIME || mime == GNOME_COPIED_FILES_MIME {
+    if is_file_mime(mime) {
         let list_bytes = match wl_paste(mime).await {
             Ok(b) => b,
             Err(_) => return Ok(()),
@@ -1034,17 +1084,11 @@ pub(super) async fn wl_publish_current(
         if list_bytes.is_empty() {
             return Ok(());
         }
-        let paths = collect_clipboard_paths(&list_bytes);
-        let mut uniq: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
-        for p in paths {
-            uniq.insert(p);
-        }
-        let paths: Vec<PathBuf> = uniq.into_iter().collect();
+        let paths = dedup_paths(&list_bytes);
         if paths.is_empty() {
             return Ok(());
         }
 
-        // send (single file raw / multi or dir tar)
         let _ = send_paths_as_file(
             &ctx.state_dir,
             &ctx.device_id,
@@ -1056,34 +1100,16 @@ pub(super) async fn wl_publish_current(
         )
         .await?;
 
-        // Same as hook/poll: avoid a follow-up text/plain `file:///...` overriding the receiver.
-        set_suppress(
-            &ctx.state_dir,
-            room,
-            "text/plain;charset=utf-8",
-            "*",
-            Duration::from_millis(1500),
-        )
-        .await;
-        set_suppress(
-            &ctx.state_dir,
-            room,
-            "text/plain",
-            "*",
-            Duration::from_millis(1500),
-        )
-        .await;
+        suppress_text_after_file(&ctx.state_dir, room).await;
         return Ok(());
     }
 
     if mime == "image/png" && image_mode == ImageMode::MultiMime {
-        // If the clipboard currently offers a non-png image type too, prefer publishing that one.
-        // This avoids publishing both png and the original format when we locally set multi-mime.
         if let Ok(out) = Command::new("wl-paste").arg("--list-types").output().await {
             let types = String::from_utf8_lossy(&out.stdout);
             let has_other = image_mimes()
                 .iter()
-                .any(|m| *m != "image/png" && types.lines().any(|l| l.trim() == *m));
+                .any(|m| *m != "image/png" && has_mime(&types, m));
             if has_other {
                 return Ok(());
             }
@@ -1102,49 +1128,20 @@ pub(super) async fn wl_publish_current(
     }
 
     if mime.starts_with("text/plain") {
-        let mut paths = collect_clipboard_paths(&bytes);
-        if !paths.is_empty() {
-            let mut existing: Vec<PathBuf> = Vec::new();
-            for p in paths.drain(..) {
-                if tokio::fs::metadata(&p).await.is_ok() {
-                    existing.push(p);
-                }
-            }
-            let mut uniq: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
-            for p in existing {
-                uniq.insert(p);
-            }
-            let existing: Vec<PathBuf> = uniq.into_iter().collect();
-            if !existing.is_empty() {
-                let _ = send_paths_as_file(
-                    &ctx.state_dir,
-                    &ctx.device_id,
-                    &ctx.device_name,
-                    room,
-                    relay,
-                    existing,
-                    max_file_bytes,
-                )
-                .await?;
-
-                set_suppress(
-                    &ctx.state_dir,
-                    room,
-                    "text/plain;charset=utf-8",
-                    "*",
-                    Duration::from_millis(1500),
-                )
-                .await;
-                set_suppress(
-                    &ctx.state_dir,
-                    room,
-                    "text/plain",
-                    "*",
-                    Duration::from_millis(1500),
-                )
-                .await;
-                return Ok(());
-            }
+        let existing = collect_existing_paths(&bytes).await;
+        if !existing.is_empty() {
+            let _ = send_paths_as_file(
+                &ctx.state_dir,
+                &ctx.device_id,
+                &ctx.device_name,
+                room,
+                relay,
+                existing,
+                max_file_bytes,
+            )
+            .await?;
+            suppress_text_after_file(&ctx.state_dir, room).await;
+            return Ok(());
         }
     }
 
@@ -1152,7 +1149,10 @@ pub(super) async fn wl_publish_current(
         match image_mode {
             ImageMode::ForcePng => match to_png(&bytes) {
                 Ok(png) => ("image/png", png),
-                Err(_) => return Ok(()),
+                Err(e) => {
+                    log::warn!("wl-publish-current: to_png failed: {:#}", e);
+                    return Ok(());
+                }
             },
             ImageMode::Passthrough | ImageMode::MultiMime | ImageMode::SpoofPng => (mime, bytes),
         }
@@ -1183,6 +1183,7 @@ pub(super) async fn wl_publish_current(
     }
     msg.sha256 = Some(sha.clone());
     send_frame(stream, msg.to_bytes()).await?;
+    last_sent_set(&ctx.state_dir, room, send_mime, &sha).await;
     log::debug!(
         "wl-watch: sent kind={:?} mime={} bytes={} sha={}",
         msg.kind,
@@ -1203,4 +1204,42 @@ pub(super) async fn wl_publish_current(
     )
     .await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choose_best_mime;
+    use node::consts::{GNOME_COPIED_FILES_MIME, URI_LIST_MIME};
+    use node::image_mode::ImageMode;
+
+    #[test]
+    fn choose_best_mime_respects_priority_and_image_mode() {
+        let mixed_file = "text/plain\nimage/png\ntext/uri-list\n";
+        assert_eq!(
+            choose_best_mime(mixed_file, ImageMode::ForcePng),
+            Some(URI_LIST_MIME)
+        );
+
+        let gnome_file = "text/plain;charset=utf-8\nx-special/gnome-copied-files\n";
+        assert_eq!(
+            choose_best_mime(gnome_file, ImageMode::ForcePng),
+            Some(GNOME_COPIED_FILES_MIME)
+        );
+
+        let multi_img = "image/png\nimage/jpeg\ntext/plain;charset=utf-8\n";
+        assert_eq!(
+            choose_best_mime(multi_img, ImageMode::ForcePng),
+            Some("image/png")
+        );
+        assert_eq!(
+            choose_best_mime(multi_img, ImageMode::MultiMime),
+            Some("image/jpeg")
+        );
+
+        let text_only = "text/plain\ntext/plain;charset=utf-8\n";
+        assert_eq!(
+            choose_best_mime(text_only, ImageMode::ForcePng),
+            Some("text/plain;charset=utf-8")
+        );
+    }
 }

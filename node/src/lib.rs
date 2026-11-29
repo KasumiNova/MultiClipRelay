@@ -29,6 +29,7 @@ pub mod history;
 pub mod image_mode;
 pub mod net;
 pub mod paths;
+pub mod state;
 pub mod suppress;
 #[path = "transfer/file.rs"]
 pub mod transfer_file;

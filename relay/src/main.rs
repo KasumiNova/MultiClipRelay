@@ -1,5 +1,6 @@
 use anyhow::{bail, Context};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -9,9 +10,36 @@ use tokio::sync::{mpsc, Mutex};
 use utils::Kind;
 use utils::Message;
 
-type Tx = mpsc::Sender<Vec<u8>>;
+type Tx = mpsc::Sender<Arc<Vec<u8>>>;
 type ConnId = u64;
-type SharedRooms = Arc<Mutex<HashMap<String, Vec<(ConnId, Tx)>>>>;
+
+#[derive(Clone)]
+struct RoomPeer {
+    conn_id: ConnId,
+    device_id: Option<String>,
+    tx: Tx,
+}
+
+type SharedRooms = Arc<Mutex<HashMap<String, Vec<RoomPeer>>>>;
+
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+fn should_forward(
+    sender_conn_id: ConnId,
+    sender_device_id: Option<&str>,
+    peer_conn_id: ConnId,
+    peer_device_id: Option<&str>,
+) -> bool {
+    if peer_conn_id == sender_conn_id {
+        return false;
+    }
+    if let (Some(src), Some(dst)) = (sender_device_id, peer_device_id) {
+        if !src.is_empty() && src == dst {
+            return false;
+        }
+    }
+    true
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -60,10 +88,10 @@ async fn handle_conn(
     rooms: SharedRooms,
     peer: std::net::SocketAddr,
 ) -> anyhow::Result<()> {
-    let conn_id: ConnId = rand_conn_id();
+    let conn_id: ConnId = next_conn_id();
     let (mut reader, mut writer_half) = socket.into_split();
     // create outbound channel
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
+    let (tx, mut rx) = mpsc::channel::<Arc<Vec<u8>>>(32);
     // writer task
     let writer = tokio::spawn(async move {
         while let Some(buf) = rx.recv().await {
@@ -71,7 +99,7 @@ async fn handle_conn(
             if writer_half.write_u32(buf.len() as u32).await.is_err() {
                 break;
             }
-            if writer_half.write_all(&buf).await.is_err() {
+            if writer_half.write_all(buf.as_slice()).await.is_err() {
                 break;
             }
         }
@@ -116,20 +144,43 @@ async fn handle_conn(
             }
         };
 
+        let msg_device_id = {
+            let trimmed = msg.device_id.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+
         // register sender into room when first message arrives
         if registered_room.is_none() {
             let r = msg.room.clone();
             let mut map = rooms.lock().await;
-            map.entry(r.clone())
-                .or_default()
-                .push((conn_id, tx.clone()));
+            map.entry(r.clone()).or_default().push(RoomPeer {
+                conn_id,
+                device_id: msg_device_id.clone(),
+                tx: tx.clone(),
+            });
             registered_room = Some(r);
             log::info!(
-                "relay: register peer={} conn_id={} room={}",
+                "relay: register peer={} conn_id={} device_id={:?} room={}",
                 peer,
                 conn_id,
+                msg_device_id,
                 registered_room.as_deref().unwrap_or("?")
             );
+        } else if let Some(ref did) = msg_device_id {
+            if let Some(ref room) = registered_room {
+                let mut map = rooms.lock().await;
+                if let Some(list) = map.get_mut(room) {
+                    if let Some(entry) = list.iter_mut().find(|p| p.conn_id == conn_id) {
+                        if entry.device_id.as_deref() != Some(did.as_str()) {
+                            entry.device_id = Some(did.clone());
+                        }
+                    }
+                }
+            }
         }
 
         // broadcast to room
@@ -137,39 +188,55 @@ async fn handle_conn(
             continue;
         }
         let room = msg.room.clone();
-        // Forward original bytes as-is (avoid re-serialization changing the wire format).
-        let out = buf;
+        // Forward original bytes as-is via Arc to avoid copying multi-MB payloads per peer.
+        let out = Arc::new(buf);
         let mut map = rooms.lock().await;
         if let Some(list) = map.get_mut(&room) {
             // Drop only closed channels (a full channel should not kick the client).
-            list.retain(|(_, s)| !s.is_closed());
-            let targets = list.len().saturating_sub(1);
-            log::debug!(
-                "relay: broadcast room={} from_conn={} peer={} targets={} bytes={}",
-                room,
-                conn_id,
-                peer,
-                targets,
-                out.len()
-            );
-            for (id, s) in list.iter() {
-                if *id == conn_id {
+            list.retain(|p| !p.tx.is_closed());
+            let mut sent = 0usize;
+            for target in list.iter() {
+                if !should_forward(
+                    conn_id,
+                    msg_device_id.as_deref(),
+                    target.conn_id,
+                    target.device_id.as_deref(),
+                ) {
                     continue;
                 }
-                let _ = s.try_send(out.clone());
+                if target.tx.try_send(Arc::clone(&out)).is_ok() {
+                    sent += 1;
+                } else {
+                    log::warn!(
+                        "relay: outbound channel full, dropped frame room={} target_conn={}",
+                        room,
+                        target.conn_id
+                    );
+                }
             }
+            log::debug!(
+                "relay: broadcast room={} from_conn={} from_device={:?} peer={} sent={} bytes={}",
+                room,
+                conn_id,
+                msg_device_id,
+                peer,
+                sent,
+                out.len()
+            );
         }
     }
 
     // cleanup writer
     drop(tx);
     let _ = writer.await;
-    // remove from rooms
+    // remove from rooms and prune empty room entries
     if let Some(room) = registered_room.clone() {
         let mut map = rooms.lock().await;
         if let Some(list) = map.get_mut(&room) {
-            // remove closed channels
-            list.retain(|(_, s)| !s.is_closed());
+            list.retain(|p| p.conn_id != conn_id && !p.tx.is_closed());
+            if list.is_empty() {
+                map.remove(&room);
+            }
         }
     }
 
@@ -183,12 +250,20 @@ async fn handle_conn(
     Ok(())
 }
 
-fn rand_conn_id() -> ConnId {
-    // Good enough for a prototype: a random-ish u64 from current time.
-    // (We avoid adding an extra dependency; collisions are extremely unlikely here.)
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
+fn next_conn_id() -> ConnId {
+    NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_forward;
+
+    #[test]
+    fn skips_same_connection_and_same_device() {
+        assert!(!should_forward(1, Some("dev-a"), 1, Some("dev-a")));
+        assert!(!should_forward(1, Some("dev-a"), 2, Some("dev-a")));
+        assert!(should_forward(1, Some("dev-a"), 2, Some("dev-b")));
+        assert!(should_forward(1, Some("dev-a"), 2, None));
+        assert!(should_forward(1, None, 2, Some("dev-b")));
+    }
 }

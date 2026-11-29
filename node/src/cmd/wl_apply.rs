@@ -1,10 +1,11 @@
-use std::time::Duration;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
 
 use utils::{Kind, Message};
 
-use node::clipboard::{wl_copy, wl_copy_multi};
+use node::clipboard::wl_copy_multi;
 use node::consts::{APPLIED_MARKER_MIME, FILE_SUPPRESS_KEY, GNOME_COPIED_FILES_MIME, URI_LIST_MIME};
 use node::hash::sha256_hex;
 use node::history::record_recv;
@@ -14,6 +15,40 @@ use node::paths::{first_8, is_tar_payload, received_dir, safe_for_filename};
 use node::suppress::{set_file_suppress, set_suppress};
 use node::transfer_file::{build_uri_list, unpack_tar_bytes};
 use node::transfer_image::to_png;
+
+const RECENT_APPLIED_TTL: Duration = Duration::from_secs(3);
+
+struct RecentApplied {
+    entries: HashMap<String, (String, Instant)>,
+    ttl: Duration,
+}
+
+impl RecentApplied {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            ttl,
+        }
+    }
+
+    fn is_recent(&self, key: &str, sha: &str) -> bool {
+        self.entries
+            .get(key)
+            .map(|(last_sha, ts)| last_sha == sha && ts.elapsed() < self.ttl)
+            .unwrap_or(false)
+    }
+
+    fn record(&mut self, key: impl Into<String>, sha: impl Into<String>) {
+        self.entries.insert(key.into(), (sha.into(), Instant::now()));
+    }
+}
+
+fn applied_marker_item(kind: &str, sha: &str) -> (String, Vec<u8>) {
+    (
+        APPLIED_MARKER_MIME.to_string(),
+        format!("applied\nkind={}\nsha={}\n", kind, sha).into_bytes(),
+    )
+}
 
 fn image_ext_from_mime(mime: &str) -> Option<&'static str> {
     match mime {
@@ -41,9 +76,9 @@ pub(super) async fn run_wl_apply(
     let reconnect_backoff = Duration::from_millis(800);
     let heartbeat_interval = Duration::from_secs(20);
 
-    // Simple loop-prevention: skip if we applied same sha recently.
-    let mut last_applied_sha: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    // Short-window loop-prevention: skip duplicate deliveries within RECENT_APPLIED_TTL,
+    // without permanently blocking future re-copies of the same content.
+    let mut recent_applied = RecentApplied::new(RECENT_APPLIED_TTL);
 
     loop {
         let stream = match connect(relay).await {
@@ -120,7 +155,7 @@ pub(super) async fn run_wl_apply(
             }
             if let Some(sha) = msg.sha256.as_deref() {
                 let key = msg.mime.clone().unwrap_or_else(|| "(no-mime)".to_string());
-                if last_applied_sha.get(&key).map(|s| s.as_str()) == Some(sha) {
+                if recent_applied.is_recent(&key, sha) {
                     continue;
                 }
             }
@@ -128,187 +163,181 @@ pub(super) async fn run_wl_apply(
             match msg.kind {
                 Kind::Text => {
                     if let Some(payload) = msg.payload.as_deref() {
+                        let sha = msg.sha256.clone().unwrap_or_else(|| sha256_hex(payload));
+                        if recent_applied.is_recent("text/plain;charset=utf-8", &sha) {
+                            continue;
+                        }
                         let preview = String::from_utf8_lossy(payload)
                             .chars()
                             .take(120)
                             .collect::<String>();
                         log::debug!("wl-apply: text preview={}", preview);
-                        wl_copy("text/plain;charset=utf-8", payload).await.ok();
-                        record_recv(&ctx.device_id, Some(ctx.device_name.clone()), room, relay, &msg).await;
-                        if let Some(sha) = msg.sha256.as_deref() {
-                            set_suppress(
-                                &ctx.state_dir,
-                                room,
-                                "text/plain;charset=utf-8",
-                                sha,
-                                Duration::from_secs(2),
-                            )
-                            .await;
-                            last_applied_sha
-                                .insert("text/plain;charset=utf-8".to_string(), sha.to_string());
+
+                        // Write suppress markers BEFORE touching the clipboard so wl-watch
+                        // cannot race ahead of suppression on the instant wl_copy commits.
+                        set_suppress(
+                            &ctx.state_dir,
+                            room,
+                            "text/plain;charset=utf-8",
+                            &sha,
+                            Duration::from_secs(2),
+                        )
+                        .await;
+                        set_suppress(
+                            &ctx.state_dir,
+                            room,
+                            "text/plain",
+                            &sha,
+                            Duration::from_secs(2),
+                        )
+                        .await;
+
+                        let items = vec![
+                            ("text/plain;charset=utf-8".to_string(), payload.to_vec()),
+                            ("text/plain".to_string(), payload.to_vec()),
+                            applied_marker_item("text", &sha),
+                        ];
+                        if let Err(e) = wl_copy_multi(items).await {
+                            log::warn!("wl-apply: wl_copy_multi(text) failed: {:#}", e);
+                            continue;
                         }
+                        record_recv(&ctx.device_id, Some(ctx.device_name.clone()), room, relay, &msg).await;
+                        recent_applied.record("text/plain;charset=utf-8", sha);
                         println!("applied text ({} bytes)", payload.len());
                     }
                 }
                 Kind::Image => {
                     if let Some(payload) = msg.payload.as_deref() {
-                        record_recv(&ctx.device_id, Some(ctx.device_name.clone()), room, relay, &msg).await;
                         let mime = msg.mime.clone().unwrap_or_else(|| "image/png".to_string());
+                        let sha = msg.sha256.clone().unwrap_or_else(|| sha256_hex(payload));
+                        if recent_applied.is_recent(&mime, &sha) {
+                            continue;
+                        }
 
                         // Best-effort: persist the received image so the UI can preview it.
                         // Path convention: $XDG_DATA_HOME/multicliprelay/received/<sha8>/image.<ext>
-                        let sha = msg.sha256.clone().unwrap_or_else(|| sha256_hex(payload));
                         let sha8 = first_8(&sha).to_string();
                         let dir = received_dir().join(&sha8);
                         tokio::fs::create_dir_all(&dir).await.ok();
                         if let Some(ext) = image_ext_from_mime(&mime) {
                             let p = dir.join(format!("image.{ext}"));
-                            // ignore errors (preview is best-effort)
-                            let _ = tokio::fs::write(&p, payload).await;
+                            if let Err(e) = tokio::fs::write(&p, payload).await {
+                                log::debug!("wl-apply: failed to cache image preview {}: {:#}", p.display(), e);
+                            }
                         } else {
                             let p = dir.join("image.bin");
-                            let _ = tokio::fs::write(&p, payload).await;
+                            if let Err(e) = tokio::fs::write(&p, payload).await {
+                                log::debug!("wl-apply: failed to cache image preview {}: {:#}", p.display(), e);
+                            }
                         }
 
-                        match image_mode {
+                        let (mut items, suppress_items, summary): (
+                            Vec<(String, Vec<u8>)>,
+                            Vec<(String, String)>,
+                            String,
+                        ) = match image_mode {
                             ImageMode::ForcePng => {
                                 let (apply_mime, apply_bytes) = match to_png(payload) {
                                     Ok(png) => ("image/png".to_string(), png),
-                                    Err(_) => (mime.clone(), payload.to_vec()),
+                                    Err(e) => {
+                                        log::warn!("wl-apply: to_png failed, falling back to {}: {:#}", mime, e);
+                                        (mime.clone(), payload.to_vec())
+                                    }
                                 };
-
-                                // If we generated a png fallback, persist it too for easier preview.
                                 if apply_mime == "image/png" {
                                     let p = dir.join("image.png");
                                     let _ = tokio::fs::write(&p, &apply_bytes).await;
                                 }
-
-                                let _ = wl_copy(&apply_mime, &apply_bytes).await;
-                                if let Some(sha) = msg.sha256.as_deref() {
-                                    set_suppress(
-                                        &ctx.state_dir,
-                                        room,
-                                        &apply_mime,
-                                        sha,
-                                        Duration::from_secs(2),
-                                    )
-                                    .await;
-                                    last_applied_sha
-                                        .insert(apply_mime.clone(), sha.to_string());
+                                let apply_sha = sha256_hex(&apply_bytes);
+                                let mut sup = vec![(apply_mime.clone(), apply_sha)];
+                                if sup[0].1 != sha {
+                                    sup.push((apply_mime.clone(), sha.clone()));
                                 }
-                                println!("applied {} ({} bytes)", apply_mime, apply_bytes.len());
+                                let summary = format!("applied {} ({} bytes)", apply_mime, apply_bytes.len());
+                                (vec![(apply_mime, apply_bytes)], sup, summary)
                             }
                             ImageMode::Passthrough => {
                                 let apply_mime = mime.clone();
                                 let apply_bytes = payload.to_vec();
-                                let _ = wl_copy(&apply_mime, &apply_bytes).await;
-                                if let Some(sha) = msg.sha256.as_deref() {
-                                    set_suppress(
-                                        &ctx.state_dir,
-                                        room,
-                                        &apply_mime,
-                                        sha,
-                                        Duration::from_secs(2),
-                                    )
-                                    .await;
-                                    last_applied_sha
-                                        .insert(apply_mime.clone(), sha.to_string());
-                                }
-                                println!("applied {} ({} bytes)", apply_mime, apply_bytes.len());
+                                let summary = format!("applied {} ({} bytes)", apply_mime, apply_bytes.len());
+                                (
+                                    vec![(apply_mime.clone(), apply_bytes)],
+                                    vec![(apply_mime, sha.clone())],
+                                    summary,
+                                )
                             }
                             ImageMode::MultiMime => {
-                                // Offer both the original format and a PNG fallback (when possible).
                                 if mime == "image/png" {
-                                    let apply_mime = mime.clone();
                                     let apply_bytes = payload.to_vec();
-                                    let _ = wl_copy(&apply_mime, &apply_bytes).await;
-                                    if let Some(sha) = msg.sha256.as_deref() {
-                                        set_suppress(
-                                            &ctx.state_dir,
-                                            room,
-                                            &apply_mime,
-                                            sha,
-                                            Duration::from_secs(2),
-                                        )
-                                        .await;
-                                        last_applied_sha
-                                            .insert(apply_mime.clone(), sha.to_string());
-                                    }
-                                    println!("applied {} ({} bytes)", apply_mime, apply_bytes.len());
+                                    let summary = format!("applied image/png ({} bytes)", apply_bytes.len());
+                                    (
+                                        vec![("image/png".to_string(), apply_bytes)],
+                                        vec![("image/png".to_string(), sha.clone())],
+                                        summary,
+                                    )
                                 } else {
                                     let orig_bytes = payload.to_vec();
                                     let mut items = vec![(mime.clone(), orig_bytes.clone())];
-                                    let mut suppress_items: Vec<(String, String)> = Vec::new();
-
-                                    // Original sha
-                                    if let Some(sha) = msg.sha256.as_deref() {
-                                        suppress_items.push((mime.clone(), sha.to_string()));
+                                    let mut sup = vec![(mime.clone(), sha.clone())];
+                                    match to_png(&orig_bytes) {
+                                        Ok(png) => {
+                                            let png_sha = sha256_hex(&png);
+                                            items.push(("image/png".to_string(), png));
+                                            sup.push(("image/png".to_string(), png_sha));
+                                        }
+                                        Err(e) => {
+                                            log::warn!("wl-apply: multi-mime png fallback failed: {:#}", e);
+                                        }
                                     }
-
-                                    if let Ok(png) = to_png(&orig_bytes) {
-                                        let png_sha = sha256_hex(&png);
-                                        items.push(("image/png".to_string(), png));
-                                        suppress_items.push(("image/png".to_string(), png_sha));
-                                    }
-
-                                    let _ = wl_copy_multi(items).await;
-                                    for (m, sha) in suppress_items {
-                                        set_suppress(
-                                            &ctx.state_dir,
-                                            room,
-                                            &m,
-                                            &sha,
-                                            Duration::from_secs(2),
-                                        )
-                                        .await;
-                                        last_applied_sha.insert(m, sha);
-                                    }
-                                    println!("applied multi-mime {} (+png fallback)", mime);
+                                    let summary = format!("applied multi-mime {} (+png fallback)", mime);
+                                    (items, sup, summary)
                                 }
                             }
                             ImageMode::SpoofPng => {
-                                // Experimental / high-risk mode: declare image/png but serve the original bytes.
-                                // Some applications may crash or hang if they trust the MIME type.
-                                log::warn!(
-                                    "spoof-png: offering image/png with original payload mime={}",
-                                    mime
-                                );
-
-                                let apply_mime = "image/png".to_string();
-                                let apply_bytes = payload.to_vec();
-                                let _ = wl_copy(&apply_mime, &apply_bytes).await;
-
-                                if let Some(sha) = msg.sha256.as_deref() {
-                                    set_suppress(
-                                        &ctx.state_dir,
-                                        room,
-                                        &apply_mime,
-                                        sha,
-                                        Duration::from_secs(2),
-                                    )
-                                    .await;
-                                    last_applied_sha
-                                        .insert(apply_mime.clone(), sha.to_string());
+                                if mime != "image/png" {
+                                    log::warn!(
+                                        "spoof-png: offering image/png with original payload mime={}",
+                                        mime
+                                    );
                                 }
-                                println!(
+                                let apply_bytes = payload.to_vec();
+                                let summary = format!(
                                     "applied spoof-png (orig {} bytes as image/png)",
                                     apply_bytes.len()
                                 );
+                                (
+                                    vec![("image/png".to_string(), apply_bytes)],
+                                    vec![("image/png".to_string(), sha.clone())],
+                                    summary,
+                                )
                             }
+                        };
+
+                        // Write suppress markers BEFORE touching the clipboard and include
+                        // APPLIED_MARKER_MIME so wl-watch short-circuits before reading bytes.
+                        for (m, s) in &suppress_items {
+                            set_suppress(&ctx.state_dir, room, m, s, Duration::from_secs(2)).await;
                         }
+                        items.push(applied_marker_item("image", &sha));
+
+                        if let Err(e) = wl_copy_multi(items).await {
+                            log::warn!("wl-apply: wl_copy_multi(image) failed: {:#}", e);
+                            continue;
+                        }
+                        record_recv(&ctx.device_id, Some(ctx.device_name.clone()), room, relay, &msg).await;
+                        for (m, s) in suppress_items {
+                            recent_applied.record(m, s);
+                        }
+                        recent_applied.record(mime, sha);
+                        println!("{}", summary);
                     }
                 }
                 Kind::File => {
                     let Some(payload) = msg.payload.as_deref() else {
                         continue;
                     };
-                    record_recv(&ctx.device_id, Some(ctx.device_name.clone()), room, relay, &msg).await;
                     let sha = msg.sha256.clone().unwrap_or_else(|| sha256_hex(payload));
-                    if last_applied_sha
-                        .get(FILE_SUPPRESS_KEY)
-                        .map(|s| s.as_str())
-                        == Some(sha.as_str())
-                    {
+                    if recent_applied.is_recent(FILE_SUPPRESS_KEY, &sha) {
                         continue;
                     }
 
@@ -319,11 +348,39 @@ pub(super) async fn run_wl_apply(
                     let safe = safe_for_filename(&name);
 
                     let dir = received_dir();
-                    tokio::fs::create_dir_all(&dir).await.ok();
+                    if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+                        log::warn!("wl-apply: failed to create received dir {}: {:#}", dir.display(), e);
+                        continue;
+                    }
                     let sha8 = first_8(&sha).to_string();
 
                     // If this is a tar bundle, extract into a directory and put that directory into the clipboard.
                     if is_tar_payload(&name, msg.mime.as_deref()) {
+                        let stem = safe
+                            .trim_end_matches(".tar")
+                            .trim_end_matches(".TAR")
+                            .to_string();
+                        let out_dir = dir.join(format!("{}_{}", sha8, stem));
+                        if let Err(e) = tokio::fs::create_dir_all(&out_dir).await {
+                            log::warn!("wl-apply: failed to create extract dir {}: {:#}", out_dir.display(), e);
+                            continue;
+                        }
+
+                        // unpack in a blocking task before touching the clipboard
+                        let out_dir2 = out_dir.clone();
+                        let payload2 = payload.to_vec();
+                        match tokio::task::spawn_blocking(move || unpack_tar_bytes(&payload2, &out_dir2)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                log::warn!("wl-apply: unpack tar failed: {:#}", e);
+                                continue;
+                            }
+                            Err(e) => {
+                                log::warn!("wl-apply: unpack tar task join failed: {:#}", e);
+                                continue;
+                            }
+                        }
+
                         // Prevent immediate feedback-loop: wl-apply writes file clipboard formats,
                         // which can trigger wl-watch almost instantly on the same machine.
                         // Use a short wildcard suppress window to ignore any file/text changes.
@@ -344,18 +401,6 @@ pub(super) async fn run_wl_apply(
                             Duration::from_millis(1500),
                         )
                         .await;
-
-                        let stem = safe
-                            .trim_end_matches(".tar")
-                            .trim_end_matches(".TAR")
-                            .to_string();
-                        let out_dir = dir.join(format!("{}_{}", sha8, stem));
-                        tokio::fs::create_dir_all(&out_dir).await.ok();
-
-                        // unpack in a blocking task
-                        let out_dir2 = out_dir.clone();
-                        let payload2 = payload.to_vec();
-                        let _ = tokio::task::spawn_blocking(move || unpack_tar_bytes(&payload2, &out_dir2)).await;
 
                         // Ensure "copy folder" semantics across file managers:
                         // expose a *single root directory* in the clipboard.
@@ -523,14 +568,29 @@ pub(super) async fn run_wl_apply(
                             ),
                         ];
 
-                        let _ = wl_copy_multi(items).await;
+                        if let Err(e) = wl_copy_multi(items).await {
+                            log::warn!("wl-apply: wl_copy_multi(tar) failed: {:#}", e);
+                            continue;
+                        }
                         println!(
                             "received bundle -> {} item(s) ({} bytes)",
                             root_paths.len(),
                             payload.len(),
                         );
                     } else {
-                        // Same feedback-loop guard for single-file payloads.
+                        // Store under a stable hash directory, keeping the original filename.
+                        let out_dir = dir.join(&sha8);
+                        if let Err(e) = tokio::fs::create_dir_all(&out_dir).await {
+                            log::warn!("wl-apply: failed to create file dir {}: {:#}", out_dir.display(), e);
+                            continue;
+                        }
+                        let out_path = out_dir.join(&safe);
+                        if let Err(e) = tokio::fs::write(&out_path, payload).await {
+                            log::warn!("wl-apply: failed to write received file {}: {:#}", out_path.display(), e);
+                            continue;
+                        }
+
+                        // Same feedback-loop guard for single-file payloads before touching clipboard.
                         set_file_suppress(&ctx.state_dir, room, "*", Duration::from_millis(1500)).await;
                         set_suppress(
                             &ctx.state_dir,
@@ -549,18 +609,11 @@ pub(super) async fn run_wl_apply(
                         )
                         .await;
 
-                        // Store under a stable hash directory, but keep the original filename.
-                        // This avoids "sha prefix" polluting the visible filename on the receiving side.
-                        let out_dir = dir.join(&sha8);
-                        tokio::fs::create_dir_all(&out_dir).await.ok();
-                        let out_path = out_dir.join(&safe);
-                        tokio::fs::write(&out_path, payload).await.ok();
-
                         // Write clipboard as file URI + plain path.
                         // NOTE: We can't preserve original remote paths; we point to the local received file.
                         let uri = build_uri_list(&vec![out_path.clone()]);
                         let plain = out_path.to_string_lossy().to_string();
-                        let _ = wl_copy_multi(vec![
+                        if let Err(e) = wl_copy_multi(vec![
                             (
                                 "text/plain;charset=utf-8".to_string(),
                                 plain.as_bytes().to_vec(),
@@ -573,12 +626,17 @@ pub(super) async fn run_wl_apply(
                                     .to_vec(),
                             ),
                         ])
-                        .await;
+                        .await
+                        {
+                            log::warn!("wl-apply: wl_copy_multi(file) failed: {:#}", e);
+                            continue;
+                        }
                         println!("received file -> {} ({} bytes)", out_path.display(), payload.len());
                     }
 
+                    record_recv(&ctx.device_id, Some(ctx.device_name.clone()), room, relay, &msg).await;
                     set_file_suppress(&ctx.state_dir, room, &sha, Duration::from_secs(2)).await;
-                    last_applied_sha.insert(FILE_SUPPRESS_KEY.to_string(), sha.clone());
+                    recent_applied.record(FILE_SUPPRESS_KEY, sha);
                 }
                 Kind::Join => {}
             }
